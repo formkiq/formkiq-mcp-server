@@ -1,6 +1,6 @@
 [project]
 name = "formkiq-mcp-server"
-version = "0.2.1"
+version = "0.3.0"
 description = "MCP server that exposes the FormKiQ OpenAPI spec and proxies selected FormKiQ API operations."
 readme = "README.md"
 license = "Apache-2.0"

@@ -19,7 +19,7 @@ Each MCP server release bundles an OpenAPI snapshot for offline startup. Its ups
 
 For release installations, let your MCP client start this server with `pipx` from a GitHub release tag, using `@vMAJOR.MINOR.PATCH`.
 
-These installation examples use MCP server release `v0.2.1`, available on GitHub and PyPI. For local development, use the checkout-based [Install](#install) and [Local Codex Development Setup](#local-codex-development-setup) instructions. Published releases are listed in [Releases](https://github.com/formkiq/formkiq-mcp-server/releases).
+These installation examples use MCP server release `v0.3.0`, available on GitHub and PyPI. For local development, use the checkout-based [Install](#install) and [Local Codex Development Setup](#local-codex-development-setup) instructions. Published releases are listed in [Releases](https://github.com/formkiq/formkiq-mcp-server/releases).
 
 Use the FormKiQ CloudFormation `HttpApiUrl` output for JWT/Cognito authentication:
 
@@ -39,7 +39,7 @@ Add this to `~/.codex/config.toml` or to a trusted project's `.codex/config.toml
 ```toml
 [mcp_servers.formkiq]
 command = "pipx"
-args = ["run", "--spec", "git+https://github.com/formkiq/formkiq-mcp-server.git@v0.2.1", "formkiq-mcp-server"]
+args = ["run", "--spec", "git+https://github.com/formkiq/formkiq-mcp-server.git@v0.3.0", "formkiq-mcp-server"]
 env = { "MCP_TRANSPORT" = "stdio", "FORMKIQ_API_ENDPOINT_URL" = "https://abc123.execute-api.us-east-1.amazonaws.com", "FORMKIQ_JWT" = "eyJ..." }
 startup_timeout_sec = 30
 tool_timeout_sec = 60
@@ -61,7 +61,7 @@ claude mcp add --transport stdio formkiq \
   --env FORMKIQ_API_ENDPOINT_URL=https://abc123.execute-api.us-east-1.amazonaws.com \
   --env FORMKIQ_JWT=eyJ... \
   --env MCP_TRANSPORT=stdio \
-  -- pipx run --spec "git+https://github.com/formkiq/formkiq-mcp-server.git@v0.2.1" formkiq-mcp-server
+  -- pipx run --spec "git+https://github.com/formkiq/formkiq-mcp-server.git@v0.3.0" formkiq-mcp-server
 ```
 
 Then check:
@@ -78,15 +78,15 @@ Inside Claude Code, use:
 
 ## PyPI and the official MCP Registry
 
-Release `0.2.1` is available on [PyPI](https://pypi.org/project/formkiq-mcp-server/0.2.1/) and in the [official MCP Registry](https://registry.modelcontextprotocol.io/?q=formkiq). It is also listed in the [Glama MCP directory](https://glama.ai/mcp/servers/formkiq/formkiq-mcp-server).
+Release `0.3.0` is available on [PyPI](https://pypi.org/project/formkiq-mcp-server/0.3.0/) and in the [official MCP Registry](https://registry.modelcontextprotocol.io/?q=formkiq). It is also listed in the [Glama MCP directory](https://glama.ai/mcp/servers/formkiq/formkiq-mcp-server).
 
 ```bash
-uvx --from formkiq-mcp-server==0.2.1 formkiq-mcp-server
+uvx --from formkiq-mcp-server==0.3.0 formkiq-mcp-server
 ```
 
-For a client that starts the server over stdio, use command `uvx`, arguments `["--from", "formkiq-mcp-server==0.2.1", "formkiq-mcp-server"]`, and the same environment configuration shown above. Keep `MCP_TRANSPORT=stdio`, provide your deployment's HTTPS JWT endpoint and a current access token, and begin with the default read-only access. This package does not provision a shared public MCP endpoint.
+For a client that starts the server over stdio, use command `uvx`, arguments `["--from", "formkiq-mcp-server==0.3.0", "formkiq-mcp-server"]`, and the same environment configuration shown above. Keep `MCP_TRANSPORT=stdio`, select a saved authentication profile or provide your deployment's HTTPS JWT endpoint and a current access token, and begin with the default read-only access. This package does not provision a shared public MCP endpoint.
 
-`server.json` contains the official-registry metadata and marks the access token as a secret configuration value. Its name must match the `mcp-name` marker in the PyPI README. Do not add real endpoints, JWTs, caller tokens, or customer data to the manifest.
+`server.json` contains the official-registry metadata, offers saved authentication profiles or static JWT configuration, and marks the static access token as secret. Create a profile with `auth login` before selecting it in a client; profile mode does not place tokens in client configuration. Its name must match the `mcp-name` marker in the PyPI README. Do not add real endpoints, JWTs, caller tokens, or customer data to the manifest.
 
 The `Publish Python package and MCP Registry` workflow publishes only from the tag matching the package and registry versions. Before the first publication, a PyPI owner must configure a trusted publisher for project `formkiq-mcp-server`, GitHub owner `formkiq`, repository `formkiq-mcp-server`, workflow `publish.yml`, and environment `pypi`. This publisher setup grants package-upload authority to that workflow and requires the account owner's approval. Publish the matching GitHub release only after CI passes.
 
@@ -102,7 +102,7 @@ The release workflow publishes the PyPI package and then its official-registry e
 - Git for cloning the repository
 - `pipx` for GitHub-backed MCP client setup, or `uv` for local development
 - a deployed FormKiQ API endpoint URL from the FormKiQ CloudFormation outputs
-- a FormKiQ JWT for API calls
+- a saved Cognito authentication profile or a current FormKiQ access token for API calls
 
 ### Install uv
 
@@ -153,15 +153,21 @@ cd formkiq-mcp-server
 uv sync --locked
 ```
 
-You can also run release `v0.2.1` directly from GitHub with `pipx`:
+You can also run release `v0.3.0` directly from GitHub with `pipx`:
 
 ```bash
-pipx run --spec "git+https://github.com/formkiq/formkiq-mcp-server.git@v0.2.1" formkiq-mcp-server
+pipx run --spec "git+https://github.com/formkiq/formkiq-mcp-server.git@v0.3.0" formkiq-mcp-server
 ```
 
 ## Renewable Cognito sign-in
 
-Renewable authentication is available in this checkout. Until a release containing it is published, run these commands from the checkout with `uv run --locked` before `formkiq-mcp-server`. Existing static `FORMKIQ_JWT` configuration continues to work.
+Renewable authentication is available starting with release `v0.3.0`. Existing static `FORMKIQ_JWT` configuration continues to work. Install or upgrade the CLI before signing in:
+
+```bash
+uv tool install --upgrade formkiq-mcp-server==0.3.0
+```
+
+For local development, prefix the commands below with `uv run --locked` from the checkout.
 
 Sign in once to create a reusable authentication profile:
 
@@ -373,7 +379,7 @@ uv run --locked python server.py
 Or, after installing/running through `pipx`:
 
 ```bash
-pipx run --spec "git+https://github.com/formkiq/formkiq-mcp-server.git@v0.2.1" formkiq-mcp-server
+pipx run --spec "git+https://github.com/formkiq/formkiq-mcp-server.git@v0.3.0" formkiq-mcp-server
 ```
 
 By default, the Python MCP SDK serves Streamable HTTP at:
@@ -524,9 +530,9 @@ export FORMKIQ_API_GROUPS="core,ocr,fulltext,ai,malware,workflows"
 
 Leaving `FORMKIQ_API_GROUPS` unset or empty selects only `core`.
 
-Installed modules are **discovered automatically at startup**. When an endpoint and JWT are configured, the server makes one read-only `GetVersion` request, with a five-second overall timeout, before serving the first tool list. You do not need to call `get_version` manually to expose module-backed tools. Only selected API Groups are exposed, and write/purge flags and caller grants still apply.
+Installed modules are **discovered automatically at startup**. With a saved authentication profile or a configured endpoint and static JWT, the server makes one read-only `GetVersion` request, with a five-second overall timeout, before serving the first tool list. You do not need to call `get_version` manually to expose module-backed tools. Only selected API Groups are exposed, and write/purge flags and caller grants still apply.
 
-For hosted HTTP, startup discovery uses the first configured caller whose operation allowlist includes `GetVersion`, with that caller's downstream JWT. If no caller grants `GetVersion`, discovery is skipped; it does not fall back to the global JWT to bypass caller policies. Allow `GetVersion` for a discovery caller, or declare installed capabilities with `FORMKIQ_MODULES`.
+For hosted HTTP, startup discovery uses the first configured caller whose operation allowlist includes `GetVersion`, with that caller's downstream JWT or saved profile. If no caller grants `GetVersion`, discovery is skipped; it does not fall back to the global JWT to bypass caller policies. Allow `GetVersion` for a discovery caller, or declare installed capabilities with `FORMKIQ_MODULES`.
 
 Discovery failures do not prevent startup. Missing credentials, authorization failures, unreachable endpoints, and invalid module responses are reported on stderr. Selected groups with missing capabilities are also named, with a reminder to declare installed but unadvertised modules. Explicit `FORMKIQ_MODULES` declarations remain effective even if discovery fails. Unknown module names are ignored.
 
@@ -795,7 +801,7 @@ export FORMKIQ_MCP_HOST="0.0.0.0"
 uv run --locked python server.py
 ```
 
-Each request requires `Authorization: Bearer <MCP client token>`. Policies restrict operation IDs and site IDs in both path and query parameters, and each caller maps to its own downstream JWT variable. For HTTP callers, `GetSites` returns only allowed site summaries (`siteId`, `title`, `status`, `roles`, `permissions`), excluding global claims and site configuration. Explicit `indexName` overrides are disabled for HTTP callers to preserve site isolation. Missing `siteId` means `default`, which must be explicitly authorized; a tenant-specific caller should supply its site. Global write/purge flags remain required even if a caller policy lists those operations. Policy files load at startup; restart to rotate tokens or policies. Use least-privilege downstream JWTs and replace them when they expire.
+Each request requires `Authorization: Bearer <MCP client token>`. Policies restrict operation IDs and site IDs in both path and query parameters, and each caller maps explicitly to a downstream JWT variable or saved authentication profile. For HTTP callers, `GetSites` returns only allowed site summaries (`siteId`, `title`, `status`, `roles`, `permissions`), excluding global claims and site configuration. Explicit `indexName` overrides are disabled for HTTP callers to preserve site isolation. Missing `siteId` means `default`, which must be explicitly authorized; a tenant-specific caller should supply its site. Global write/purge flags remain required even if a caller policy lists those operations. Policy files load at startup; restart after changing caller policies or MCP caller tokens. Use least-privilege downstream identities. Saved profiles renew access tokens automatically; replace expired static JWTs manually.
 
 HTTP uses stateless MCP requests so caller identity remains attached to each request. A single async HTTP client is reused for the application lifespan. Requests have a 10-second connect timeout and 30-second network-operation timeout.
 
