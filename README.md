@@ -159,7 +159,99 @@ You can also run release `v0.2.1` directly from GitHub with `pipx`:
 pipx run --spec "git+https://github.com/formkiq/formkiq-mcp-server.git@v0.2.1" formkiq-mcp-server
 ```
 
-## Configure
+## Renewable Cognito sign-in
+
+Renewable authentication is available in this checkout. Until a release containing it is published, run these commands from the checkout with `uv run --locked` before `formkiq-mcp-server`. Existing static `FORMKIQ_JWT` configuration continues to work.
+
+Sign in once to create a reusable authentication profile:
+
+```text
+formkiq-mcp-server auth login --profile supplier-test
+formkiq-mcp-server auth status --profile supplier-test
+formkiq-mcp-server auth logout --profile supplier-test
+```
+
+Login prompts for the FormKiQ HTTPS API endpoint (`HttpApiUrl`), Cognito region, user pool ID, app client ID, username, and password. Binding values can also be supplied with `--api-endpoint`, `--region`, `--user-pool-id`, and `--client-id`; they are not secrets. `--client-secret` prompts securely for a confidential app client's secret. Passwords, tokens, client secrets, and verification codes are never command-line arguments or CLI output. User passwords are not stored.
+
+The default flow is `USER_SRP_AUTH`, using pycognito's SRP implementation. `--flow password` uses `USER_PASSWORD_AUTH` when the existing app client permits it. Both are enabled by the FormKiQ Cognito template. The CLI handles SMS, TOTP, and email verification challenges, MFA selection, and required password changes/account attributes. MFA enrollment, custom challenges, passkeys, and device SRP challenges return actionable unsupported-flow errors; complete the required setup in the deployment's existing sign-in application and retry. No command changes user-pool settings, MFA requirements, or allowed authentication flows.
+
+When Cognito issues device metadata, the CLI asks before registering this CLI device, confirms the device key, and honors Cognito's separate remember-device confirmation. Declining registration leaves credentials unsaved. The confirmed device key is stored securely and supplied during refresh. Interactive reauthentication always performs a new user sign-in rather than silently using a remembered device to skip MFA.
+
+### Select a profile in the MCP server
+
+Configure the MCP server environment or `.env` with only a profile name:
+
+```dotenv
+FORMKIQ_AUTH_PROFILE=supplier-test
+MCP_TRANSPORT=stdio
+```
+
+The profile supplies its bound endpoint, so `FORMKIQ_API_ENDPOINT_URL` is optional in this mode. If supplied, it must match the bound endpoint. A profile cannot be rebound to another endpoint, region, pool, or client while signed in: choose another name or log out first. Access-token issuer, app client, and token-use claims are checked against the binding; these checks schedule renewal and prevent accidental identity mixing, while FormKiQ remains responsible for signature validation and authorization.
+
+For an installed server, the MCP client's launch settings can contain only:
+
+```json
+{
+  "command": "formkiq-mcp-server",
+  "env": {
+    "MCP_TRANSPORT": "stdio",
+    "FORMKIQ_AUTH_PROFILE": "supplier-test"
+  }
+}
+```
+
+Use the same OS account and credential-store settings that were used for CLI login. The existing API Group, write, purge, and workspace settings can be supplied alongside this profile selection.
+
+**A global profile and a nonempty `FORMKIQ_JWT` are mutually exclusive.** Startup rejects the combination instead of choosing an identity silently. Unset an older exported JWT and remove it from `.env` when switching modes. Existing environment variables still take precedence over `.env`. No access or refresh tokens belong in MCP client configuration.
+
+### Credential storage and concurrent clients
+
+Desktop authentication defaults to supported OS credential stores through `keyring`: macOS Keychain, Windows Credential Locker, Secret Service, or KWallet. Unlock/configure the platform store before login. Unsupported, unavailable, and plaintext fallback backends are rejected; the application never silently falls back to a file. Keyring authorization/unlock prompts are OS credential-store prompts, not automatic Cognito sign-in.
+
+For a headless POSIX host, explicitly select a protected credential file outside **every Git repository**:
+
+```dotenv
+FORMKIQ_CREDENTIAL_STORE=file
+FORMKIQ_CREDENTIAL_FILE=/home/service/.config/formkiq-mcp/credentials.json
+```
+
+Use the same store settings for CLI login and all MCP processes. CLI equivalents are `--store file --credential-file /absolute/path/to/credentials.json`. The application creates private directories/files (0700/0600), rejects unsafe existing permissions, symlinks and non-regular credential files, and commits updates with a temporary file, fsync, and atomic replacement. It does not encrypt this explicitly selected file; protect the host account and backups. Windows uses its platform credential store; the file backend requires POSIX permission semantics.
+
+Refresh tokens, access tokens, required app-client secrets, and device keys are stored together with their binding. The application does not repeatedly rewrite `.env`. A bounded cross-process OS lock protects the entire read–refresh–write transaction; credentials are reloaded after acquiring it, so concurrent MCP clients reuse an already renewed token. File storage serializes all profiles in that file to avoid lost updates. Keyring lock files contain no credentials and live in a private user state directory (or an absolute, outside-repository `FORMKIQ_AUTH_DIR`).
+
+Rotated credentials must be persisted before renewal reports success or a request uses the new token. If persistence fails, the process retains the pending replacement in memory and blocks success: restore credential-store access and retry that same process before restarting it. A hard process kill between Cognito issuing a rotated token and local persistence can still lose that replacement; distributed issuer/local-store transactions are not atomic.
+
+### Automatic renewal and failure behavior
+
+MCP renews access tokens within 60 seconds of expiry, including after a normal server restart. It uses `GetTokensFromRefreshToken` for both rotation modes, supplies `ClientSecret` and `DeviceKey` when required, retains the previous refresh token when no replacement is returned, and preserves the original refresh session's start. Cognito enforces the original refresh-session expiry: rotation does **not** extend it. Expired/revoked sessions or required reauthentication produce a redacted `reauthentication_required` error. Run `auth login` again for that profile; MCP tool calls never start an interactive login.
+
+Connectivity and server failures (`authentication_unavailable`), throttling (`authentication_throttled`), credential-store failures (`credential_storage_error`), and configuration errors are distinct from reauthentication. Transient failures retain credentials and do not ask for a new sign-in. Requests sharing a provider share a five-second transient-failure cooldown; this prevents queued requests from immediately repeating the same failed refresh. Startup module discovery uses the same provider, even without a static JWT; its existing nonfatal timeout still applies.
+
+An unexpected upstream 401 permits at most one forced renewal and replay of a safe read. Parallel requests reuse a peer's replacement token. A 403 does not cause renewal or replay. Writes and purge are never replayed after 401, timeouts, or ambiguous transport failures; they can renew credentials before their initial request. Static JWT mode remains static and does not gain refresh/retry behavior.
+
+`auth status` reads only local state and reports binding and readiness without printing credentials or contacting Cognito. `auth logout` revokes the current refresh token before deleting local state; transient revocation failures retain it so logout can be retried. `--local-only` explicitly forgets local state without remote revocation for offline cleanup.
+
+### Hosted caller bindings
+
+MCP bearer tokens remain separate from Cognito credentials. Each caller policy must select **exactly one** downstream identity: the existing `jwt_env` or an explicit `auth_profile`:
+
+```json
+{
+  "clients": [{
+    "id": "supplier",
+    "token_sha256": "<SHA-256 of the MCP caller token>",
+    "auth_profile": "supplier-test",
+    "allowed_operations": ["GetVersion", "GetDocuments", "GetDocument"],
+    "allowed_sites": ["supplier-workspace"]
+  }]
+}
+```
+
+Hosted profile callers require an explicit `FORMKIQ_API_ENDPOINT_URL`, and every selected profile must match it. A global `FORMKIQ_AUTH_PROFILE` cannot be combined with caller policies. No hosted request falls back to a global identity. Operation grants, site/workspace restrictions, API Groups, write flags, and purge flags remain enforced before requesting credentials or forwarding API calls. Startup discovery still requires an explicitly authorized `GetVersion` caller.
+
+The authentication acceptance tests use mocked Cognito and FormKiQ responses. They demonstrate reads before expiry, after renewal, and after recreating the server from persisted credentials, plus actual process-lock contention. They are not live Cognito validation. AWS references: [refresh behavior](https://docs.aws.amazon.com/cognito/latest/developerguide/amazon-cognito-user-pools-using-the-refresh-token.html) and [GetTokensFromRefreshToken parameters](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_GetTokensFromRefreshToken.html).
+
+## Configure static JWT authentication
 
 Set the FormKiQ API endpoint and a current Cognito `AccessToken` from the same deployment. Set `FORMKIQ_JWT` to the token text; the server adds the `Bearer` prefix. Restart the server after changing the token. For JWT authentication, `FORMKIQ_API_ENDPOINT_URL` should be the `HttpApiUrl` value from the FormKiQ CloudFormation stack outputs.
 
@@ -204,7 +296,7 @@ In Windows PowerShell:
 Remove-Item Env:FORMKIQ_API_ENDPOINT_URL, Env:FORMKIQ_API_BASE_URL, Env:FORMKIQ_JWT -ErrorAction SilentlyContinue
 ```
 
-The template includes API Groups, module declarations, transport, and write/purge flags. File values are literal; `${VAR}` interpolation is disabled. `.env` and `.env.*` files are ignored by Git, with `.env.example` included as the shareable template. Restart after editing the file; JWT refresh is still manual.
+The template includes API Groups, module declarations, transport, and write/purge flags. File values are literal; `${VAR}` interpolation is disabled. `.env` and `.env.*` files are ignored by Git, with `.env.example` included as the shareable template. Restart after editing the file; static JWT replacement remains manual. Authentication profiles renew credentials automatically without editing this file.
 
 If your MCP client launches the server from a different directory, configure its working directory or use an explicit file path with `uv`:
 
@@ -519,7 +611,7 @@ For local development from a checkout, use `uv` in `~/.codex/config.toml` or in 
 command = "uv"
 args = ["run", "--locked", "python", "server.py"]
 cwd = "/Users/you/Documents/github/formkiq-mcp-server"
-env_vars = ["FORMKIQ_API_ENDPOINT_URL", "FORMKIQ_JWT", "FORMKIQ_API_GROUPS", "FORMKIQ_MODULES", "FORMKIQ_AUTO_DISCOVER", "FORMKIQ_ENABLE_WRITES", "FORMKIQ_ENABLE_PURGE"]
+env_vars = ["FORMKIQ_API_ENDPOINT_URL", "FORMKIQ_JWT", "FORMKIQ_AUTH_PROFILE", "FORMKIQ_CREDENTIAL_STORE", "FORMKIQ_CREDENTIAL_FILE", "FORMKIQ_API_GROUPS", "FORMKIQ_MODULES", "FORMKIQ_AUTO_DISCOVER", "FORMKIQ_ENABLE_WRITES", "FORMKIQ_ENABLE_PURGE"]
 startup_timeout_sec = 30
 tool_timeout_sec = 60
 enabled = true
