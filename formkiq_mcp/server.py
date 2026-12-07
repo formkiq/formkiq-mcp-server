@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import sys
 import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
@@ -17,6 +18,8 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
+from .auth_errors import AuthConfigurationError, AuthError
+from .credentials import ProfileCredentialProvider, StaticCredentialProvider
 from .openapi import (
     OpenApiCatalog,
     OpenApiProxyError,
@@ -38,10 +41,26 @@ WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint
 
 
 class ProxyRuntime:
-    def __init__(self, settings: Settings, catalog: OpenApiCatalog, client_factory: Callable[..., httpx.AsyncClient]):
+    def __init__(
+        self,
+        settings: Settings,
+        catalog: OpenApiCatalog,
+        client_factory: Callable[..., httpx.AsyncClient],
+        credential_provider=None,
+        profile_provider_factory=ProfileCredentialProvider,
+    ):
         self.settings = settings
         self.catalog = catalog
         self.client_factory = client_factory
+        self.profile_provider_factory = profile_provider_factory
+        self.global_credentials = credential_provider or (
+            profile_provider_factory(settings.auth_profile, endpoint=settings.api_endpoint)
+            if settings.auth_profile
+            else StaticCredentialProvider(settings.jwt, settings.api_endpoint)
+        )
+        self.api_endpoint = settings.api_endpoint or self.global_credentials.endpoint
+        self.caller_credentials = {}
+        self.credential_lock = asyncio.Lock()
         self.client: httpx.AsyncClient | None = None
         self.users = 0
         self.lock = asyncio.Lock()
@@ -83,13 +102,17 @@ class ProxyRuntime:
             self.discovery_message = "Auto-discovery is disabled (FORMKIQ_AUTO_DISCOVER=false)."
         elif "GetVersion" not in self.catalog.operations:
             self.discovery_message = "Auto-discovery skipped: the custom spec does not include GetVersion."
-        elif not self.settings.api_endpoint:
+        elif not self.api_endpoint:
             self.discovery_message = "Auto-discovery skipped: configure FORMKIQ_API_ENDPOINT_URL."
         elif self.settings.callers and not (
             policy := next((p for p in self.settings.callers if "GetVersion" in p.allowed_operations), None)
         ):
             self.discovery_message = "Auto-discovery skipped: no configured caller is allowed GetVersion."
-        elif not (os.getenv(policy.jwt_env, "").strip() if policy else self.settings.jwt):
+        elif not (
+            (policy.auth_profile or os.getenv(policy.jwt_env, "").strip())
+            if policy
+            else (self.settings.auth_profile or self.settings.jwt)
+        ):
             self.discovery_message = "Auto-discovery skipped: configure a downstream FormKiQ JWT."
         else:
             context = caller_context.set(policy)
@@ -98,9 +121,19 @@ class ProxyRuntime:
                     await self.invoke("GetVersion")
             except TimeoutError:
                 self.discovery_message = "Auto-discovery timed out; check endpoint connectivity and retry get_version."
-            except ToolError:
+            except ToolError as exc:
                 # Upstream error bodies can contain sensitive data; do not log the exception.
-                self.discovery_message = "Auto-discovery failed; check the endpoint and JWT, then retry get_version."
+                code = str(exc).partition(":")[0]
+                self.discovery_message = {
+                    "reauthentication_required": "Auto-discovery requires Cognito sign-in again: run auth login for the selected profile.",
+                    "credential_storage_error": "Auto-discovery could not access credential storage; restore access and retry without replacing credentials.",
+                    "authentication_throttled": "Auto-discovery was throttled by Cognito; wait and retry. Credentials were retained.",
+                    "authentication_unavailable": "Auto-discovery could not reach Cognito; check connectivity and retry. Credentials were retained.",
+                    "authentication_configuration_error": "Auto-discovery authentication configuration is invalid; check the profile binding or static JWT configuration.",
+                }.get(
+                    code,
+                    "Auto-discovery failed; check the endpoint and downstream authentication, then retry get_version.",
+                )
             finally:
                 caller_context.reset(context)
 
@@ -139,6 +172,25 @@ class ProxyRuntime:
         }
         caller = caller_context.get()
         return frozenset(enabled & caller.allowed_operations if caller else enabled)
+
+    async def credentials(self):
+        caller = caller_context.get()
+        if caller is None:
+            if self.settings.callers:
+                raise AuthConfigurationError(
+                    "An authenticated MCP caller is required; no global downstream identity is available for hosted requests."
+                )
+            return self.global_credentials
+        async with self.credential_lock:
+            if caller.id not in self.caller_credentials:
+                self.caller_credentials[caller.id] = (
+                    await asyncio.to_thread(
+                        self.profile_provider_factory, caller.auth_profile, endpoint=self.api_endpoint
+                    )
+                    if caller.auth_profile
+                    else StaticCredentialProvider(lambda: os.getenv(caller.jwt_env, "").strip(), self.api_endpoint)
+                )
+        return self.caller_credentials[caller.id]
 
     def operation(self, operation_id: str) -> dict[str, Any]:
         if operation_id not in self.enabled_ids():
@@ -268,84 +320,94 @@ class ProxyRuntime:
                     )
                 query_args["deleteType"] = "SOFT_DELETE" if query_args["softDelete"] else "HARD_DELETE"
             path = substitute_path_params(operation["path"], path_args)
-            if not self.settings.api_endpoint:
+            if not self.api_endpoint:
                 raise OpenApiProxyError("FORMKIQ_API_ENDPOINT_URL is required to call FormKiQ operations")
-            token = os.getenv(caller.jwt_env, "").strip() if caller else self.settings.jwt
-            if not token:
-                raise OpenApiProxyError("A downstream FormKiQ JWT is required for this caller")
+            provider = await self.credentials()
+            token = await provider.get_token()
             headers = {name: scalar(value) for name, value in header_args.items()}
             headers.update({"Accept": "application/json", "Authorization": f"Bearer {token}"})
-            url = self.settings.api_endpoint + path
+            url = self.api_endpoint + path
             if httpx.URL(url).raw_path.decode("ascii") != urlsplit(url).path:
                 raise OpenApiProxyError("Path parameters changed the target URL")
             if self.client is None:
                 raise OpenApiProxyError("The proxy client lifespan has not started")
-            async with self.client.stream(
-                operation["method"],
-                url,
-                params=query_parameters(operation, query_args),
-                json=args.get("body"),
-                headers=headers,
-            ) as response:
-                status = response.status_code
-                if (
-                    status in {301, 302, 303, 307, 308}
-                    and mode == "read"
-                    and str(status) in operation["responseStatusCodes"]
-                ):
+            for attempt in range(2):
+                async with self.client.stream(
+                    operation["method"],
+                    url,
+                    params=query_parameters(operation, query_args),
+                    json=args.get("body"),
+                    headers=headers,
+                ) as response:
+                    status = response.status_code
+                    if status == 401 and mode == "read" and provider.renewable and attempt == 0:
+                        await response.aclose()
+                        token = await provider.get_token(rejected_token=token)
+                        headers["Authorization"] = f"Bearer {token}"
+                        continue
+                    if (
+                        status in {301, 302, 303, 307, 308}
+                        and mode == "read"
+                        and str(status) in operation["responseStatusCodes"]
+                    ):
+                        result = self.bounded(
+                            {
+                                "operationId": operation_id,
+                                "method": operation["method"],
+                                "statusCode": status,
+                                "ok": True,
+                                "body": provider.redact(self.redirect_body(response)),
+                            }
+                        )
+                        outcome = "success"
+                        return result
+                    content = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        if len(content) + len(chunk) > self.settings.max_response_bytes:
+                            raise OpenApiProxyError(
+                                f"Upstream response (HTTP {status}) exceeds FORMKIQ_MAX_RESPONSE_BYTES; "
+                                "request fewer results or use GetDocumentUrl"
+                            )
+                        content.extend(chunk)
+                    content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                    if not content:
+                        body = None
+                    elif content_type == "application/json" or content_type.endswith("+json"):
+                        try:
+                            body = json.loads(content)
+                        except (ValueError, UnicodeError) as exc:
+                            raise OpenApiProxyError(f"Upstream returned invalid JSON (HTTP {status})") from exc
+                    elif content_type.startswith("text/") or not content_type:
+                        body = content.decode("utf-8", errors="replace")
+                    else:
+                        raise OpenApiProxyError(
+                            f"Unsupported upstream content type (HTTP {status}); use GetDocumentUrl"
+                        )
+                    body = provider.redact(body)
+                    if not response.is_success:
+                        error = {"operationId": operation_id, "statusCode": status, "ok": False, "body": body}
+                        if response.headers.get("retry-after"):
+                            error["retryAfter"] = response.headers["retry-after"]
+                        raise ToolError(json.dumps(self.bounded(provider.redact(error)), ensure_ascii=False))
                     result = self.bounded(
                         {
                             "operationId": operation_id,
                             "method": operation["method"],
                             "statusCode": status,
                             "ok": True,
-                            "body": self.redirect_body(response),
+                            "body": self.process_body(operation_id, body),
                         }
                     )
                     outcome = "success"
                     return result
-                content = bytearray()
-                async for chunk in response.aiter_bytes():
-                    if len(content) + len(chunk) > self.settings.max_response_bytes:
-                        raise OpenApiProxyError(
-                            f"Upstream response (HTTP {status}) exceeds FORMKIQ_MAX_RESPONSE_BYTES; "
-                            "request fewer results or use GetDocumentUrl"
-                        )
-                    content.extend(chunk)
-                content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-                if not content:
-                    body = None
-                elif content_type == "application/json" or content_type.endswith("+json"):
-                    try:
-                        body = json.loads(content)
-                    except (ValueError, UnicodeError) as exc:
-                        raise OpenApiProxyError(f"Upstream returned invalid JSON (HTTP {status})") from exc
-                elif content_type.startswith("text/") or not content_type:
-                    body = content.decode("utf-8", errors="replace")
-                else:
-                    raise OpenApiProxyError(f"Unsupported upstream content type (HTTP {status}); use GetDocumentUrl")
-                if not response.is_success:
-                    error = {"operationId": operation_id, "statusCode": status, "ok": False, "body": body}
-                    if response.headers.get("retry-after"):
-                        error["retryAfter"] = response.headers["retry-after"]
-                    raise ToolError(json.dumps(self.bounded(error), ensure_ascii=False))
-                result = self.bounded(
-                    {
-                        "operationId": operation_id,
-                        "method": operation["method"],
-                        "statusCode": status,
-                        "ok": True,
-                        "body": self.process_body(operation_id, body),
-                    }
-                )
-                outcome = "success"
-                return result
         except httpx.TimeoutException as exc:
             raise ToolError(
                 f"FormKiQ request timed out for {operation_id}; check the operation before retrying a write"
             ) from exc
         except httpx.HTTPError as exc:
             raise ToolError(f"FormKiQ transport failed for {operation_id}; check endpoint connectivity") from exc
+        except AuthError as exc:
+            raise ToolError(f"{exc.code}: {exc}") from None
         except (OpenApiProxyError, ValueError) as exc:
             raise ToolError(str(exc)) from exc
         finally:
@@ -438,6 +500,9 @@ def create_server(
     settings: Settings | None = None,
     catalog: OpenApiCatalog | None = None,
     client_factory: Callable[..., httpx.AsyncClient] = httpx.AsyncClient,
+    *,
+    credential_provider=None,
+    profile_provider_factory=ProfileCredentialProvider,
 ) -> FormKiQMCP:
     settings = settings or Settings.from_env()
     catalog = catalog or OpenApiCatalog(
@@ -446,7 +511,7 @@ def create_server(
             os.getenv("FORMKIQ_OPENAPI_URL", "").strip() or None,
         )
     )
-    runtime = ProxyRuntime(settings, catalog, client_factory)
+    runtime = ProxyRuntime(settings, catalog, client_factory, credential_provider, profile_provider_factory)
     mcp = FormKiQMCP(runtime)
 
     @mcp.resource("openapi://formkiq/jwt")
@@ -519,10 +584,19 @@ def create_server(
     return mcp
 
 
-def main() -> None:
+def main(argv=None) -> None:
     # Limit automatic discovery to the launch directory and preserve client/host settings.
     load_dotenv(Path.cwd() / ".env", override=False, interpolate=False)
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments:
+        from .auth_cli import main as auth_main
+
+        raise SystemExit(auth_main(arguments))
     transport = os.getenv("MCP_TRANSPORT", "streamable-http")
     if transport not in {"stdio", "streamable-http"}:
         raise OpenApiProxyError("MCP_TRANSPORT must be stdio or streamable-http")
-    create_server().run(transport=transport)
+    try:
+        create_server().run(transport=transport)
+    except AuthError as exc:
+        print(f"{exc.code}: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None

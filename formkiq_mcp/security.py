@@ -16,6 +16,8 @@ from urllib.parse import urlsplit
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from .auth_errors import AuthConfigurationError
+from .auth_storage import profile_name
 from .openapi import ALLOWED_OPERATION_IDS, OpenApiProxyError
 from .operations import API_GROUPS
 
@@ -62,6 +64,7 @@ class CallerPolicy:
     jwt_env: str
     allowed_operations: frozenset[str]
     allowed_sites: frozenset[str]
+    auth_profile: str | None = None
 
 
 caller_context: ContextVar[CallerPolicy | None] = ContextVar("formkiq_caller", default=None)
@@ -78,15 +81,18 @@ def load_policies(filename: str) -> tuple[CallerPolicy, ...]:
             policy = CallerPolicy(
                 id=client["id"],
                 token_sha256=client["token_sha256"],
-                jwt_env=client["jwt_env"],
+                jwt_env=client.get("jwt_env", ""),
                 allowed_operations=frozenset(client["allowed_operations"]),
                 allowed_sites=frozenset(client["allowed_sites"]),
+                auth_profile=client.get("auth_profile"),
             )
             if (
                 not isinstance(policy.id, str)
                 or not re.fullmatch(r"[\w.-]{1,80}", policy.id)
                 or not re.fullmatch(r"[0-9a-f]{64}", policy.token_sha256)
-                or not re.fullmatch(r"[A-Z_][A-Z0-9_]*", policy.jwt_env)
+                or not isinstance(policy.jwt_env, str)
+                or bool(policy.jwt_env) == bool(policy.auth_profile)
+                or (policy.jwt_env and not re.fullmatch(r"[A-Z_][A-Z0-9_]*", policy.jwt_env))
                 or not policy.allowed_operations
                 or not policy.allowed_operations <= ALLOWED_OPERATION_IDS
                 or any(not isinstance(site, str) or not site for site in policy.allowed_sites)
@@ -94,13 +100,15 @@ def load_policies(filename: str) -> tuple[CallerPolicy, ...]:
                 or not isinstance(client["allowed_sites"], list)
             ):
                 raise ValueError
-            if not os.getenv(policy.jwt_env, "").strip():
+            if policy.auth_profile:
+                profile_name(policy.auth_profile)
+            if policy.jwt_env and not os.getenv(policy.jwt_env, "").strip():
                 raise OpenApiProxyError(f"Missing downstream JWT variable for caller {policy.id}: {policy.jwt_env}")
             policies.append(policy)
         if len({p.id for p in policies}) != len(policies) or len({p.token_sha256 for p in policies}) != len(policies):
             raise ValueError
         return tuple(policies)
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, AuthConfigurationError) as exc:
         if isinstance(exc, OpenApiProxyError):
             raise
         raise OpenApiProxyError(
@@ -121,8 +129,26 @@ class Settings:
     api_groups: frozenset[str] = frozenset({"core"})
     modules: frozenset[str] = frozenset()
     auto_discover: bool = True
+    auth_profile: str | None = None
 
     def __post_init__(self) -> None:
+        for caller in self.callers:
+            if bool(caller.jwt_env) == bool(caller.auth_profile):
+                raise AuthConfigurationError(
+                    "Each hosted caller must select exactly one jwt_env or auth_profile downstream identity."
+                )
+            if caller.auth_profile:
+                profile_name(caller.auth_profile)
+        if self.auth_profile:
+            profile_name(self.auth_profile)
+            if self.jwt or self.callers:
+                raise AuthConfigurationError(
+                    "A global authentication profile cannot be combined with FORMKIQ_JWT or hosted caller policies. Unset the JWT, or bind profiles explicitly to individual callers."
+                )
+        if any(c.auth_profile for c in self.callers) and not self.api_endpoint:
+            raise AuthConfigurationError(
+                "Hosted callers with authentication profiles require an explicit FormKiQ API endpoint."
+            )
         if not self.api_groups <= API_GROUPS:
             raise OpenApiProxyError("Unknown FORMKIQ_API_GROUPS; choose from " + ", ".join(sorted(API_GROUPS)))
         object.__setattr__(self, "api_groups", self.api_groups | {"core"})
@@ -146,6 +172,7 @@ class Settings:
                 api_endpoint=os.getenv("FORMKIQ_API_ENDPOINT_URL", "").strip()
                 or os.getenv("FORMKIQ_API_BASE_URL", "").strip(),
                 jwt=os.getenv("FORMKIQ_JWT", "").strip() or None,
+                auth_profile=os.getenv("FORMKIQ_AUTH_PROFILE", "").strip() or None,
                 enable_writes=boolean_env("FORMKIQ_ENABLE_WRITES"),
                 enable_purge=boolean_env("FORMKIQ_ENABLE_PURGE"),
                 auto_discover=boolean_env("FORMKIQ_AUTO_DISCOVER", default=True),

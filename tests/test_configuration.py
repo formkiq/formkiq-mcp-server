@@ -20,7 +20,7 @@ class DotenvTests(unittest.TestCase):
         with patch("formkiq_mcp.server.create_server") as factory:
             settings = []
             factory.side_effect = lambda: settings.append(Settings.from_env()) or factory.return_value
-            main()
+            main([])
             return settings[0], factory.return_value.run.call_args.kwargs["transport"]
 
     def test_dotenv_loads_settings_and_transport_before_startup(self):

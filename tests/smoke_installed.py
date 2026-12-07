@@ -1,7 +1,9 @@
 """Verify the installed wheel from a working directory outside the checkout."""
 
 import asyncio
+import os
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -15,6 +17,25 @@ async def smoke():
         raise RuntimeError("Installed console entry point is missing")
     # The SDK inherits only basic OS variables; do not forward deployment credentials.
     with tempfile.TemporaryDirectory() as directory:
+        commands = [["--help"], ["auth", "login", "--help"]]
+        if os.name != "nt":
+            commands.append(
+                [
+                    "auth",
+                    "status",
+                    "--profile",
+                    "smoke",
+                    "--store",
+                    "file",
+                    "--credential-file",
+                    str(Path(directory, "credentials.json")),
+                ]
+            )
+        for arguments in commands:
+            result = subprocess.run(
+                [command, *arguments], cwd=directory, capture_output=True, text=True, timeout=10, check=True
+            )
+            assert result.stdout
         Path(directory, ".env").write_text("MCP_TRANSPORT=stdio\nFORMKIQ_API_GROUPS=core\n")
         params = StdioServerParameters(command=command, env={}, cwd=directory)
         async with stdio_client(params) as (read, write):
@@ -34,7 +55,9 @@ async def smoke():
                 schema = await session.call_tool("describe_operation", {"operation_id": "GetSitesSchema"})
                 assert not schema.isError
                 assert schema.structuredContent["requiredPermission"] == "READ_SCHEMAS"
-    print("Installed wheel: console entry point, .env startup, stdio, schemas, and bundled resource passed")
+    print(
+        "Installed wheel: authentication CLI, console entry point, .env startup, stdio, schemas, and bundled resource passed"
+    )
 
 
 if __name__ == "__main__":
