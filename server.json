@@ -8,12 +8,12 @@
     "url": "https://github.com/formkiq/formkiq-mcp-server",
     "source": "github"
   },
-  "version": "0.2.1",
+  "version": "0.3.0",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "formkiq-mcp-server",
-      "version": "0.2.1",
+      "version": "0.3.0",
       "runtimeHint": "uvx",
       "transport": { "type": "stdio" },
       "environmentVariables": [
@@ -23,16 +23,36 @@
         },
         {
           "name": "FORMKIQ_API_ENDPOINT_URL",
-          "description": "HTTPS HttpApiUrl from your FormKiQ deployment's CloudFormation outputs.",
+          "description": "HTTPS HttpApiUrl; required for static JWT mode. Optional with a saved profile, whose endpoint must match if supplied.",
           "format": "string",
-          "isRequired": true
+          "isRequired": false
         },
         {
           "name": "FORMKIQ_JWT",
-          "description": "Current raw Cognito AccessToken with the intended FormKiQ site permissions.",
+          "description": "Static raw Cognito AccessToken with the intended FormKiQ site permissions. Leave unset when using FORMKIQ_AUTH_PROFILE.",
           "format": "string",
-          "isRequired": true,
+          "isRequired": false,
           "isSecret": true
+        },
+        {
+          "name": "FORMKIQ_AUTH_PROFILE",
+          "description": "Saved Cognito profile created with auth login under the same OS account. Select this or FORMKIQ_JWT; never both.",
+          "format": "string",
+          "isRequired": false
+        },
+        {
+          "name": "FORMKIQ_CREDENTIAL_STORE",
+          "description": "Use the same credential store as auth login. Defaults to the native OS credential store; file is for headless POSIX hosts.",
+          "format": "string",
+          "choices": ["keyring", "file"],
+          "default": "keyring",
+          "isRequired": false
+        },
+        {
+          "name": "FORMKIQ_CREDENTIAL_FILE",
+          "description": "Absolute protected credential-file path outside Git repositories; only set with FORMKIQ_CREDENTIAL_STORE=file.",
+          "format": "filepath",
+          "isRequired": false
         }
       ]
     }
